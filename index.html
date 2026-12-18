@@ -61,6 +61,96 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){retur
 function digits(s){return String(s||'').replace(/\D/g,'');}
 function fixCC(s){return digits(s);}
 function normGT(s){s=String(s||'').trim().toLowerCase();return /^n[ữu]/.test(s)?'Nữ':(/^nam/.test(s)?'Nam':s);}
+/* ===== BỘ QUÉT NHANH: ZXing-C++ (WebAssembly) chạy ở luồng riêng + tự phóng to vào mã QR ===== */
+var ZXW={url:'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/iife/reader/index.js',wasm:'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/reader/zxing_reader.wasm',w:null,ready:null,id:0,cb:{}};
+function zxwStart(){
+  if(ZXW.ready)return ZXW.ready;
+  ZXW.ready=new Promise(function(res){
+    try{
+      var src="importScripts('"+ZXW.url+"');var R=ZXingWASM.prepareZXingModule({overrides:{locateFile:function(p,pre){return p.endsWith('.wasm')?'"+ZXW.wasm+"':pre+p;}},fireImmediately:true});"+
+        "R.then(function(){postMessage({ready:1});},function(){postMessage({ready:0});});"+
+        "onmessage=function(e){var d=e.data;R.then(function(){return ZXingWASM.readBarcodes(d.img,d.opt);}).then(function(r){"+
+        "postMessage({id:d.id,r:r.map(function(x){return {t:x.text,v:x.isValid,p:x.position};})});"+
+        "}).catch(function(err){postMessage({id:d.id,r:[],e:String(err)});});};";
+      var w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+      var to=setTimeout(function(){res(false);},15000);
+      w.onmessage=function(e){var d=e.data;if('ready' in d){clearTimeout(to);if(!d.ready){ZXW.w=null;}res(!!d.ready);return;}var f=ZXW.cb[d.id];if(f){delete ZXW.cb[d.id];f(d.r||[]);}};
+      w.onerror=function(){clearTimeout(to);res(false);};
+      ZXW.w=w;
+    }catch(e){res(false);}
+  });
+  return ZXW.ready;
+}
+/* gửi ảnh sang luồng riêng để đọc; trả về [{t,v,p}] */
+function zxwRead(img,opt){
+  return new Promise(function(res){
+    if(!ZXW.w)return res([]);
+    var id=++ZXW.id,to=setTimeout(function(){delete ZXW.cb[id];res([]);},4000);
+    ZXW.cb[id]=function(r){clearTimeout(to);res(r);};
+    try{ZXW.w.postMessage({id:id,img:img,opt:opt},[img.data.buffer]);}catch(e){clearTimeout(to);delete ZXW.cb[id];res([]);}
+  });
+}
+var ZXO_FAST={formats:['QRCode'],tryHarder:true,tryRotate:true,tryInvert:false,tryDownscale:true,maxNumberOfSymbols:1,returnErrors:true,textMode:'Plain',characterSet:'UTF8'};
+var ZXO_HARD={formats:['QRCode'],tryHarder:true,tryRotate:true,tryInvert:true,tryDownscale:true,tryDenoise:true,maxNumberOfSymbols:1,returnErrors:true,binarizer:'GlobalHistogram',textMode:'Plain',characterSet:'UTF8'};
+/* cắt 1 vùng của khung hình (toạ độ gốc) → ImageData kích thước out */
+var GRAB={c:null,x:null};
+function grab(src,x,y,w,h,outW){
+  if(!(w>=2&&h>=2&&isFinite(w)&&isFinite(h)&&outW>=2))return null;
+  var s=outW/w,ow=Math.max(1,Math.round(w*s)),oh=Math.max(1,Math.round(h*s));
+  if(!GRAB.c){GRAB.c=document.createElement('canvas');}
+  var c=GRAB.c;if(c.width!==ow||c.height!==oh){c.width=ow;c.height=oh;GRAB.x=c.getContext('2d',{willReadFrequently:true});}
+  GRAB.x.imageSmoothingQuality='high';GRAB.x.drawImage(src,x,y,w,h,0,0,ow,oh);
+  return {img:GRAB.x.getImageData(0,0,ow,oh),s:s};
+}
+/* vị trí mã (trong toạ độ ảnh cắt) → khung bao trong toạ độ gốc */
+function posBox(p,x0,y0,s){
+  var xs=[p.topLeft.x,p.topRight.x,p.bottomLeft.x,p.bottomRight.x],ys=[p.topLeft.y,p.topRight.y,p.bottomLeft.y,p.bottomRight.y];
+  var a=Math.min.apply(0,xs),b=Math.max.apply(0,xs),c=Math.min.apply(0,ys),d=Math.max.apply(0,ys);
+  return {x:x0+a/s,y:y0+c/s,w:(b-a)/s,h:(d-c)/s};
+}
+/* 1 lượt đọc trên 1 khung hình: luân phiên vùng ô vuông / cả khung / bám theo vị trí mã đã thấy */
+async function zxwFrame(v,st){
+  var vw=v.videoWidth,vh=v.videoHeight;if(!vw)return null;
+  st.n=(st.n||0)+1;
+  var tasks=[];
+  var lock=st.pos&&Date.now()-st.posT<1500;
+  if(lock){
+    /* đã thấy mã nhưng chưa đọc được → cắt sát mã ở độ phân giải gốc, phóng to ~2 lần */
+    var b=st.pos,m=Math.max(b.w,b.h)*0.35,x=Math.max(0,b.x-m),y=Math.max(0,b.y-m),w=Math.min(vw-x,b.w+2*m),h=Math.min(vh-y,b.h+2*m);
+    var out=Math.max(420,Math.min(1100,Math.max(w,h)*2));
+    tasks.push({x:x,y:y,w:w,h:h,out:out,opt:st.n%2?ZXO_HARD:ZXO_FAST});
+  }else if(st.n%3!==0){
+    var r=frameRect(v,0.35);tasks.push({x:r.x,y:r.y,w:r.s,h:r.s,out:Math.min(1100,r.s),opt:ZXO_FAST});
+  }else{
+    tasks.push({x:0,y:0,w:vw,h:vh,out:Math.min(1280,vw),opt:ZXO_FAST});
+  }
+  for(var i=0;i<tasks.length;i++){
+    var T=tasks[i],g=grab(v,T.x,T.y,T.w,T.h,T.out);if(!g){st.pos=null;continue;}var r2=await zxwRead(g.img,T.opt);
+    for(var k=0;k<r2.length;k++){
+      if(r2[k].v&&r2[k].t)return r2[k].t;
+      if(r2[k].p){var pb=posBox(r2[k].p,T.x,T.y,g.s);if(pb.w>8&&pb.h>8&&isFinite(pb.x)&&isFinite(pb.y)){st.pos=pb;st.posT=Date.now();}}
+    }
+  }
+  return null;
+}
+/* đọc 1 ảnh tĩnh (chụp / chọn ảnh) */
+async function zxwPhoto(img){
+  var W=img.naturalWidth||img.width,H=img.naturalHeight||img.height;
+  var pos=null;
+  for(var ms of [1600,2400,1000]){
+    var g=grab(img,0,0,W,H,Math.min(ms,W));if(!g)continue;var r=await zxwRead(g.img,ZXO_FAST);
+    for(var k=0;k<r.length;k++){if(r[k].v&&r[k].t)return r[k].t;if(r[k].p&&!pos){var pb=posBox(r[k].p,0,0,g.s);if(pb.w>8&&pb.h>8)pos=pb;}}
+    if(pos)break;
+  }
+  if(pos){
+    var m=Math.max(pos.w,pos.h)*0.35,x=Math.max(0,pos.x-m),y=Math.max(0,pos.y-m),w=Math.min(W-x,pos.w+2*m),h=Math.min(H-y,pos.h+2*m);
+    for(var out of [900,1300,600]){for(var o of [ZXO_FAST,ZXO_HARD]){var g2=grab(img,x,y,w,h,out);if(!g2)continue;var r3=await zxwRead(g2.img,o);for(var j=0;j<r3.length;j++)if(r3[j].v&&r3[j].t)return r3[j].t;}}
+  }
+  var g3=grab(img,0,0,W,H,Math.min(2000,W));if(!g3)return null;var r4=await zxwRead(g3.img,ZXO_HARD);
+  for(var q=0;q<r4.length;q++)if(r4[q].v&&r4[q].t)return r4[q].t;
+  return null;
+}
+
 /* ===== Quét mã QR trên thẻ Căn cước / CCCD ===== */
 var QRS={stream:null,raf:0,cb:null,det:null,busy:false};
 function parseCCCD(txt){
@@ -130,6 +220,7 @@ async function qrDecodeImage(file){
   try{
     var img=await new Promise(function(res,rej){var i=new Image();i.onload=function(){res(i);};i.onerror=rej;i.src=url;});
     var W=img.naturalWidth,H=img.naturalHeight;
+    if(await zxwStart()){if(msg)msg.textContent='Đang đọc ảnh (ZXing)…';var tz=await zxwPhoto(img);if(tz){qrDone(tz);return;}}
     /* 1) đọc cả ảnh ở nhiều kích thước */
     var sizes=[1200,1800,800,2600];
     for(var k=0;k<sizes.length;k++){
@@ -200,7 +291,7 @@ function qrPicker(img,url){
   document.getElementById('qrPickGo').onclick=read;
 }
 function openQR(cb,title){
-  qrStop();QRS.cb=cb;QRS.bad=null;zbarInit().then(function(ok){var e=document.getElementById('qrEng');if(e)e.textContent='Bộ giải mã: '+(ok?'ZBar':'jsQR (dự phòng)');});
+  qrStop();QRS.cb=cb;QRS.bad=null;zbarInit();zxwStart().then(function(ok){var e=document.getElementById('qrEng');if(e)e.textContent='Bộ giải mã: '+(ok?'ZXing-C++ (luồng riêng, tự phóng to)':'ZBar (dự phòng – chưa tải được ZXing)');});
   try{if(!QRS.det&&'BarcodeDetector' in window)QRS.det=new BarcodeDetector({formats:['qr_code']});}catch(e){QRS.det=null;}
   var ov=document.createElement('div');ov.id='qrOv';
   ov.innerHTML='<div class="qrbox"><div class="qrhead"><b>'+esc(title||'Quét mã QR trên thẻ Căn cước / CCCD')+'</b><button class="x" id="qrX">×</button></div>'+
@@ -245,7 +336,7 @@ async function qrFound(txt,src){
   QRS.done=true;qrFreeze(src);qrState('okk','✔ Đã chụp – đang đọc thông tin');
   var m=document.getElementById('qrMsg');if(m)m.innerHTML='<b style="color:#4ade80">✔ Đã tự động chụp và đọc được mã QR.</b> Đang điền thông tin…';
   try{navigator.vibrate&&navigator.vibrate(60);}catch(e){}
-  setTimeout(function(){qrDone(txt);},650);
+  setTimeout(function(){qrDone(txt);},120);
 }
 async function startCam(){
   var v=document.getElementById('qrV'),msg=document.getElementById('qrMsg');
@@ -264,35 +355,31 @@ async function startCam(){
       if(Object.keys(adv).length)await tr.applyConstraints({advanced:[adv]});}catch(e){}
     var ic=null;try{if(window.ImageCapture)ic=new ImageCapture(tr);}catch(e){}
     msg.innerHTML='Đặt <b>mã QR ở góc trên mặt trước thẻ</b> vừa khít ô vuông và giữ yên – phần mềm <b>tự quét, tự chụp và tự đọc</b>.';
-    var c=document.createElement('canvas'),ctx=c.getContext('2d',{willReadFrequently:true}),n=0,t0=Date.now(),lastShot=Date.now();
+    var c=document.createElement('canvas'),ctx=c.getContext('2d',{willReadFrequently:true}),n=0,t0=Date.now(),lastShot=Date.now(),zs={};
+    var useZX=await zxwStart();
     var tick=async function(){
       if(!QRS.stream||QRS.done)return;
-      QRS.raf=requestAnimationFrame(tick);
-      if(QRS.busy||v.readyState<2||!v.videoWidth)return;
-      n++;if(n%2)return;
-      QRS.busy=true;
+      if(QRS.busy||v.readyState<2||!v.videoWidth){QRS.raf=requestAnimationFrame(tick);return;}
+      QRS.busy=true;n++;
       try{
-        /* luân phiên: đúng ô vuông (thu nhỏ, nhanh) và ô vuông nới rộng ở độ phân giải gốc */
-        var r=frameRect(v,(n/2)%2?0.12:0.35),out=(n/2)%2?Math.min(640,r.s):Math.min(1100,r.s);
-        c.width=c.height=Math.round(out);ctx.drawImage(v,r.x,r.y,r.s,r.s,0,0,c.width,c.height);
-        var t=await decodeCanvas(c,ctx);
+        var t=null;
+        if(useZX){t=await zxwFrame(v,zs);if(zs.pos&&Date.now()-zs.posT<300&&!t)qrState('shot','Đã thấy mã – đang phóng to…');}
+        else{var r=frameRect(v,n%2?0.12:0.35),out=n%2?Math.min(640,r.s):Math.min(1100,r.s);c.width=c.height=Math.round(out);ctx.drawImage(v,r.x,r.y,r.s,r.s,0,0,c.width,c.height);t=await decodeCanvas(c,ctx);}
         if(t){await qrFound(t,v);return;}
-        if(Date.now()-t0>2500)qrState('',QRS.bad?'Không phải mã QR căn cước':'Đưa gần/xa một chút cho nét');
+        if(Date.now()-t0>2500&&!(zs.pos&&Date.now()-zs.posT<1500))qrState('',QRS.bad?'Không phải mã QR căn cước':'Đưa gần/xa một chút cho nét');
         /* tự chụp ảnh độ phân giải cao (Android) khi quét video chưa đọc được */
         if(ic&&Date.now()-lastShot>3000){
           lastShot=Date.now();qrState('shot','📸 Đang tự chụp…');
           try{
             var bm;try{bm=await createImageBitmap(await ic.takePhoto());}catch(e){bm=await ic.grabFrame();}
             if(QRS.done||!QRS.stream)return;
-            var rr=frameRect(v,0.3),px=rr.fx*bm.width,py=rr.fy*bm.height,ps=Math.min(rr.fs*bm.width,rr.fsy*bm.height);
-            var c2=document.createElement('canvas'),o2=Math.min(1400,ps);c2.width=c2.height=Math.round(o2);
-            var x2=c2.getContext('2d',{willReadFrequently:true});x2.drawImage(bm,px,py,ps,ps,0,0,c2.width,c2.height);
-            var t2=await decodeCanvas(c2,x2);
+            var t2=useZX?await zxwPhoto(bm):null;
             if(t2){await qrFound(t2,v);return;}
           }catch(e){ic=null;}
           qrState('', 'Đặt mã QR vào ô vuông');
         }
       }catch(e){}finally{QRS.busy=false;}
+      if(QRS.stream&&!QRS.done)QRS.raf=requestAnimationFrame(tick);
     };
     tick();
     /* chạm vào khung hình để lấy nét lại */
@@ -324,12 +411,13 @@ async function send(txt,info){
   qrStop();
   homeMsg('✔ Đã đọc: <b>'+esc(info.hoTen||info.cccd)+'</b><br>Đang gửi về app…');
   var body=JSON.stringify({t:TK,q:txt}),ok=false;
-  try{await fetch(EX,{method:'POST',mode:'no-cors',headers:{'Content-Type':'text/plain;charset=utf-8'},body:body});ok=true;}catch(e){}
-  if(!ok){try{ok=navigator.sendBeacon(EX,new Blob([body],{type:'text/plain;charset=utf-8'}));}catch(e){}}
+  /* gửi ngay kiểu "bắn rồi quên": trình duyệt tự gửi nốt kể cả khi tab đã đóng */
+  try{ok=navigator.sendBeacon(EX,new Blob([body],{type:'text/plain;charset=utf-8'}));}catch(e){}
+  if(!ok){try{await fetch(EX,{method:'POST',mode:'no-cors',keepalive:true,headers:{'Content-Type':'text/plain;charset=utf-8'},body:body});ok=true;}catch(e){}}
   if(!ok){homeMsg('<span style="color:#f87171">Không gửi được về app</span> – kiểm tra mạng rồi bấm thử lại.<br><br><button class="btn ok" id="again">Gửi lại</button>');document.getElementById('again').onclick=function(){send(txt,info);};return;}
   try{navigator.vibrate&&navigator.vibrate(80);}catch(e){}
   homeMsg('✔ Đã gửi <b>'+esc(info.hoTen||info.cccd)+'</b> về app.<br>Đang quay lại app…');
-  setTimeout(closeOrBack,900);
+  setTimeout(closeOrBack,250);
 }
 function start(){
   if(!VALID){homeMsg('Hãy mở trang này bằng nút <b>📷 Quét bằng camera</b> trong app Phúc tra hộ khẩu.');return;}
@@ -338,6 +426,7 @@ function start(){
   document.getElementById('qrX').onclick=function(){qrStop();closeOrBack();};
   var ov=document.getElementById('qrOv');ov.onclick=null;
 }
+zxwStart();
 start();
 </script>
 </body></html>
